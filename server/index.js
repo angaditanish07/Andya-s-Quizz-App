@@ -44,6 +44,33 @@ const playerSessions = new Map();
 io.on('connection', (socket) => {
   console.log('User connected:', socket.id);
 
+  // Admin joins quiz control channel to claim admin socket for a quiz code
+  socket.on('admin-join-quiz', async ({ quizCode }) => {
+    try {
+      const code = (quizCode || '').toUpperCase();
+
+      if (!activeQuizzes.has(code)) {
+        const Quiz = require('./models/Quiz');
+        const quizDoc = await Quiz.findOne({ quizCode: code });
+        if (!quizDoc) {
+          socket.emit('quiz-error', { message: 'Quiz not found' });
+          return;
+        }
+        global.createQuiz(quizDoc.toObject(), socket.id, code);
+      } else {
+        // Update admin socket id for this session
+        const quiz = activeQuizzes.get(code);
+        quiz.adminId = socket.id;
+      }
+
+      socket.join(code);
+      socket.emit('admin-joined', { quizCode: code });
+    } catch (e) {
+      console.error('admin-join-quiz error:', e);
+      socket.emit('quiz-error', { message: 'Could not join as admin' });
+    }
+  });
+
   // Player joins quiz
   socket.on('join-quiz', async ({ quizCode, playerName }) => {
     const code = quizCode.toUpperCase();
@@ -84,7 +111,8 @@ io.on('connection', (socket) => {
         name: playerName,
         id: socket.id,         // Use id for consistency
         score: 0,              // Always start with score 0
-        answers: []            // Track answers for leaderboard
+        answers: [],           // Track answers for leaderboard
+        currentQuestionIndex: 0
       });
     }
 
@@ -121,10 +149,10 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Player submits answer
+  // Player submits answer (self-paced scoring and progression)
   socket.on('submit-answer', (data) => {
     try {
-      const { answer, timeLeft } = data;
+      const { answer, timeLeft } = data; // per-user remaining seconds
       const session = playerSessions.get(socket.id);
       
       if (!session) return;
@@ -132,19 +160,24 @@ io.on('connection', (socket) => {
       const quiz = activeQuizzes.get(session.quizCode);
       if (!quiz || !quiz.isActive) return;
 
-      const currentQuestion = quiz.quizData.questions[quiz.currentQuestionIndex];
-      if (!currentQuestion) return;
-
       const player = quiz.players.find(p => p.id === socket.id);
       if (!player) return;
 
-      if (player.answers[quiz.currentQuestionIndex] !== undefined) return;
+      const currentIndex = player.currentQuestionIndex || 0;
+      const currentQuestion = quiz.quizData.questions[currentIndex];
+      if (!currentQuestion) return;
+
+      if (player.answers[currentIndex] !== undefined) return;
 
       const isCorrect = answer === currentQuestion.correctAnswer;
-      const timeBonus = Math.max(0, timeLeft / 10);
-      const points = isCorrect ? Math.floor(currentQuestion.points * (0.5 + timeBonus)) : 0;
+      const maxTime = currentQuestion.timer || 10;
+      // Strict scoring: only correct answers get time-weighted decimal points.
+      // points = question.points * (timeLeft / maxTime), rounded to 1 decimal
+      const speedFactor = Math.max(0, Math.min(1, (timeLeft || 0) / maxTime));
+      const rawPoints = isCorrect ? currentQuestion.points * speedFactor : 0;
+      const points = Math.round(rawPoints * 10) / 10;
 
-      player.answers[quiz.currentQuestionIndex] = { answer, isCorrect, points, timeLeft };
+      player.answers[currentIndex] = { answer, isCorrect, points, timeLeft };
       player.score += points;
 
       socket.emit('answer-result', {
@@ -155,27 +188,125 @@ io.on('connection', (socket) => {
 
       const leaderboard = [...quiz.players] // ✅ FIXED
         .sort((a, b) => b.score - a.score)
-        .map(p => ({ name: p.name, score: p.score }));
+        .map(p => ({ name: p.name, score: Math.round(p.score * 10) / 10 }));
       
       io.to(session.quizCode).emit('leaderboard-update', leaderboard);
+
+      // Advance only this player
+      player.currentQuestionIndex = currentIndex + 1;
+      if (player.currentQuestionIndex < quiz.quizData.questions.length) {
+        sendQuestionToPlayer(socket, quiz);
+      } else {
+        // Player finished; emit ended just to this socket
+        socket.emit('quiz-ended', {
+          finalLeaderboard: leaderboard.map((p, index) => ({ position: index + 1, ...p })),
+          totalQuestions: quiz.quizData.questions.length
+        });
+      }
 
     } catch (error) {
       console.error('Error submitting answer:', error);
     }
   });
 
-  // Admin starts quiz
+  // Admin starts quiz (self-paced: send first question to each player)
   socket.on('start-quiz', (data) => {
     const { quizCode } = data;
     const quiz = activeQuizzes.get(quizCode);
     
     if (quiz && quiz.adminId === socket.id && !quiz.isActive) { // ✅ Admin check
+      // Reset quiz state so it can be started again after ending
       quiz.isActive = true;
       quiz.currentQuestionIndex = 0;
-      startQuestion(quizCode);
+      // Reset all players' progress and scores
+      for (const p of quiz.players) {
+        p.score = 0;
+        p.answers = [];
+        p.currentQuestionIndex = 0;
+      }
+      // Initialize per-player indices and send first question to each
+      for (const player of quiz.players) {
+        if (typeof player.currentQuestionIndex !== 'number') player.currentQuestionIndex = 0;
+        const playerSocket = io.sockets.sockets.get(player.id);
+        if (playerSocket) {
+          sendQuestionToPlayer(playerSocket, quiz);
+        }
+      }
+
+      // Push initial leaderboard to everyone (admin can listen too)
+      const leaderboard = [...quiz.players]
+        .sort((a, b) => b.score - a.score)
+        .map(p => ({ name: p.name, score: p.score }));
+      io.to(quizCode).emit('leaderboard-update', leaderboard);
     }
   });
 
+  // Player requests current game state (useful after route changes)
+  socket.on('get-current-state', ({ quizCode }) => {
+    try {
+      const code = (quizCode || '').toUpperCase();
+      const quiz = activeQuizzes.get(code);
+      if (!quiz) return;
+
+      // Always send latest leaderboard
+      const leaderboard = [...quiz.players]
+        .sort((a, b) => b.score - a.score)
+        .map(p => ({ name: p.name, score: p.score }));
+      socket.emit('leaderboard-update', leaderboard);
+
+      // If game already active, send the player's current question
+      if (quiz.isActive) {
+        sendQuestionToPlayer(socket, quiz);
+      } else {
+        // Not active: inform client it is waiting
+        socket.emit('quiz-status', { status: 'waiting' });
+      }
+    } catch (e) {
+      console.error('get-current-state error:', e);
+    }
+  });
+
+  // Admin or clients can request current leaderboard anytime
+  socket.on('get-leaderboard', ({ quizCode }) => {
+    const code = (quizCode || '').toUpperCase();
+    const quiz = activeQuizzes.get(code);
+    if (!quiz) return;
+    const leaderboard = [...quiz.players]
+      .sort((a, b) => b.score - a.score)
+      .map(p => ({ name: p.name, score: p.score }));
+    socket.emit('leaderboard-update', leaderboard);
+  });
+
+  // Player leaves quiz voluntarily
+  socket.on('leave-quiz', () => {
+    try {
+      const session = playerSessions.get(socket.id);
+      if (!session) return;
+      const code = session.quizCode;
+      const quiz = activeQuizzes.get(code);
+      if (!quiz) return;
+
+      // Remove player
+      quiz.players = quiz.players.filter(p => p.id !== socket.id);
+      playerSessions.delete(socket.id);
+
+      // Leave the room
+      socket.leave(code);
+
+      // Update others
+      const leaderboard = [...quiz.players]
+        .sort((a, b) => b.score - a.score)
+        .map(p => ({ name: p.name, score: p.score }));
+      io.to(code).emit('leaderboard-update', leaderboard);
+      io.to(code).emit('player-list', quiz.players);
+      io.to(code).emit('player-left', { totalPlayers: quiz.players.length });
+
+      // Acknowledge to leaver
+      socket.emit('left-quiz');
+    } catch (e) {
+      console.error('leave-quiz error:', e);
+    }
+  });
   // Admin next question
   socket.on('next-question', (data) => {
     const { quizCode } = data;
@@ -215,6 +346,9 @@ io.on('connection', (socket) => {
           .map(p => ({ name: p.name, score: p.score }));
         
         io.to(session.quizCode).emit('leaderboard-update', leaderboard);
+        // Also emit updated player list and a player-left event for waiting rooms
+        io.to(session.quizCode).emit('player-list', quiz.players);
+        io.to(session.quizCode).emit('player-left', { totalPlayers: quiz.players.length });
       }
       playerSessions.delete(socket.id);
     }
@@ -247,6 +381,28 @@ function startQuestion(quizCode) {
   }, (question.timer || 10) * 1000);
 }
 
+// Send current question to a single player socket based on their own index
+function sendQuestionToPlayer(targetSocket, quiz) {
+  try {
+    const player = quiz.players.find(p => p.id === targetSocket.id);
+    if (!player) return;
+    const idx = player.currentQuestionIndex || 0;
+    const question = quiz.quizData.questions[idx];
+    if (!question) return;
+    const questionData = {
+      questionIndex: idx,
+      totalQuestions: quiz.quizData.questions.length,
+      question: question.question,
+      options: question.options,
+      points: question.points,
+      timer: question.timer || 10
+    };
+    targetSocket.emit('question-start', questionData);
+  } catch (e) {
+    console.error('sendQuestionToPlayer error:', e);
+  }
+}
+
 function endQuiz(quizCode) {
   const quiz = activeQuizzes.get(quizCode);
   if (!quiz) return;
@@ -266,6 +422,20 @@ function endQuiz(quizCode) {
     finalLeaderboard,
     totalQuestions: quiz.quizData.questions.length
   });
+
+  // Persist results for later viewing
+  try {
+    const Result = require('./models/Result');
+    const title = quiz.quizData?.title || '';
+    Result.create({
+      quizCode: quizCode,
+      title,
+      finalLeaderboard,
+      totalQuestions: quiz.quizData.questions.length
+    }).catch(err => console.error('Persist result error:', err));
+  } catch (e) {
+    console.error('Result model error:', e);
+  }
 
   setTimeout(() => activeQuizzes.delete(quizCode), 5 * 60 * 1000);
 }

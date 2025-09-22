@@ -189,4 +189,20 @@ router.get('/join/:code', async (req, res) => {
   }
 });
 
+// Get stored results by quiz code
+router.get('/results/:code', verifyToken, async (req, res) => {
+  try {
+    const code = req.params.code.toUpperCase();
+    const Result = require('../models/Result');
+    const result = await Result.findOne({ quizCode: code }).sort({ createdAt: -1 });
+    if (!result) {
+      return res.status(404).json({ message: 'Results not found' });
+    }
+    res.json(result);
+  } catch (error) {
+    console.error('Get results error:', error);
+    res.status(500).json({ message: 'Server error fetching results' });
+  }
+});
+
 module.exports = router;
